@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Ente Auth
+Comment=Get 2FA codes from Ente Auth (trigger: "e <service>")
+Icon=dialog-password
+Type=Service
+X-KDE-ServiceTypes=Plasma/Runner
+X-KDE-PluginInfo-Name=ente-auth
+X-KDE-PluginInfo-Version=1.0
+X-KDE-PluginInfo-License=MIT
+X-KDE-PluginInfo-EnabledByDefault=true
+X-Plasma-API=DBus
+X-Plasma-DBusRunner-Service=org.kde.runners.ente
+X-Plasma-DBusRunner-Path=/runner
+X-Plasma-Request-Actions-Once=true

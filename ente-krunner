@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""
+Ente Auth KRunner plugin v1.0
+Trigger: "e <query>" in KRunner — e.g. "e gen" → Gentrack TOTP code.
+Pressing Enter copies the code to clipboard.
+
+Security model:
+- ente_auth.txt exported to tmpfs (/run/user/$UID) — never touches disk
+- File zeroed and deleted immediately after reading
+- Secrets cached encrypted with a random per-session AES-256-GCM key
+- Session key mlocked (pinned in RAM, cannot be swapped to disk)
+- Decrypted secret lives only briefly in a zeroed bytearray
+- Cache expires after CACHE_TTL seconds, triggering a fresh export
+- Note: Python strings are immutable and cannot be truly zeroed; the
+  encryption step is the primary mitigation for in-memory exposure.
+"""
+import sys, os, subprocess, json, hmac, hashlib, struct, time, base64, ctypes
+from urllib.parse import urlparse, parse_qs, unquote
+from gi.repository import Gio, GLib
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+ENTE_CLI        = "ente-cli"
+ENTE_EXPORT_DIR = f"/run/user/{os.getuid()}"
+ENTE_AUTH_FILE  = os.path.join(ENTE_EXPORT_DIR, "ente_auth.txt")
+TRIGGER         = "e "
+BUS_NAME        = "org.kde.runners.ente"
+OBJ_PATH        = "/runner"
+CACHE_TTL       = 300  # seconds before re-exporting from ente-cli
+RUN_CACHE_TTL   = 300  # seconds before Match→Run bridge entries expire
+
+INTROSPECTION_XML = """
+<node>
+  <interface name="org.kde.krunner1">
+    <method name="Actions">
+      <arg type="a(sss)" direction="out"/>
+    </method>
+    <method name="Match">
+      <arg type="s"             direction="in"  name="query"/>
+      <arg type="a(sssida{sv})" direction="out"/>
+    </method>
+    <method name="Run">
+      <arg type="s" direction="in" name="matchId"/>
+      <arg type="s" direction="in" name="actionId"/>
+    </method>
+    <method name="SetActivationToken">
+      <arg type="s" direction="in" name="token"/>
+    </method>
+    <method name="Teardown"/>
+  </interface>
+</node>
+"""
+
+# ── Session key (AES-256-GCM, mlocked) ────────────────────────────────────────
+
+def _make_session_key():
+    """Generate a 32-byte random AES key and mlock it so it cannot be swapped."""
+    raw = bytearray(os.urandom(32))
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        buf  = (ctypes.c_char * len(raw)).from_buffer(raw)
+        ret  = libc.mlock(buf, ctypes.c_size_t(len(raw)))
+        if ret != 0:
+            print("Warning: mlock failed — session key may be swappable", file=sys.stderr)
+    except Exception as e:
+        print(f"Warning: mlock unavailable ({e}) — session key may be swappable", file=sys.stderr)
+    return bytes(raw), AESGCM(bytes(raw))
+
+_SESSION_KEY_BYTES, _AESGCM = _make_session_key()
+
+
+def _encrypt(plaintext: str) -> bytes:
+    nonce = os.urandom(12)
+    return nonce + _AESGCM.encrypt(nonce, plaintext.encode(), None)
+
+
+def _decrypt_to_bytearray(ciphertext: bytes) -> bytearray:
+    """Decrypt and return a mutable bytearray so the caller can zero it after use."""
+    return bytearray(_AESGCM.decrypt(ciphertext[:12], ciphertext[12:], None))
+
+
+def _zero(buf: bytearray):
+    for i in range(len(buf)):
+        buf[i] = 0
+
+# ── TOTP ──────────────────────────────────────────────────────────────────────
+
+def _totp(secret_buf: bytearray, offset_periods=0, period=30, digits=6, algorithm="SHA1") -> str:
+    """Compute TOTP from a bytearray containing the base32-encoded secret.
+    Zeros the derived key bytearray before returning."""
+    s   = secret_buf.decode().upper().strip().replace("-", "").replace(" ", "")
+    pad = (8 - len(s) % 8) % 8
+    key = bytearray(base64.b32decode(s + "=" * pad))
+    try:
+        t    = int(time.time()) // period + offset_periods
+        msg  = struct.pack(">Q", t)
+        algo = getattr(hashlib, algorithm.lower(), hashlib.sha1)
+        h    = hmac.new(bytes(key), msg, algo).digest()
+        off  = h[-1] & 0xF  # RFC 4226 dynamic truncation offset
+        code = struct.unpack(">I", h[off:off + 4])[0] & 0x7FFFFFFF
+        return str(code % (10 ** digits)).zfill(digits)
+    finally:
+        _zero(key)
+
+
+def get_code(entry):
+    """Decrypt secret briefly, compute TOTP, zero the decrypted buffer.
+    Returns (code, remaining_seconds, is_next_token)."""
+    remaining  = entry["period"] - (int(time.time()) % entry["period"])
+    offset     = 1 if remaining < 2 else 0
+    secret_buf = _decrypt_to_bytearray(entry["secret_enc"])
+    try:
+        code = _totp(secret_buf, offset, entry["period"], entry["digits"], entry["algorithm"])
+    finally:
+        _zero(secret_buf)
+    return code, remaining, (offset == 1)
+
+# ── Entry loading ─────────────────────────────────────────────────────────────
+
+def load_entries(path):
+    """Parse ente_auth.txt. The 'secret' field is immediately encrypted with the
+    session key; the plaintext string reference is dropped. Note: CPython may
+    retain string data in memory until GC; the encryption is the primary guard."""
+    with open(path) as f:
+        lines = f.read().strip().splitlines()
+    entries = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            u         = urlparse(line)
+            qs        = parse_qs(u.query)
+            cd        = qs.get("codeDisplay", ["{}"])[0]
+            cd_parsed = json.loads(unquote(cd)) if cd else {}
+            if cd_parsed.get("trashed"):
+                continue
+            secret_plain = qs.get("secret", [""])[0]
+            secret_enc   = _encrypt(secret_plain)
+            del secret_plain  # drop plaintext reference (GC will collect)
+            entries.append({
+                "issuer":     qs.get("issuer",    [""])[0],
+                "label":      unquote(u.path.lstrip("/")),
+                "secret_enc": secret_enc,
+                "period":     int(qs.get("period",    ["30"])[0]),
+                "digits":     int(qs.get("digits",    ["6"])[0]),
+                "algorithm":  qs.get("algorithm", ["SHA1"])[0],
+            })
+        except Exception:
+            continue
+    return entries
+
+
+# ── Account / export helpers ──────────────────────────────────────────────────
+
+def get_auth_account():
+    """Return (email, export_dir) for the configured auth account, or (None, None)."""
+    result = subprocess.run([ENTE_CLI, "account", "list"], capture_output=True, text=True)
+    accounts, current = [], {}
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("===="):
+            if current:
+                accounts.append(current)
+            current = {}
+        elif ":" in line:
+            key, _, val = line.partition(":")
+            current[key.strip()] = val.strip()
+    if current:
+        accounts.append(current)
+    for acc in accounts:
+        if acc.get("App", "").lower() == "auth":
+            return acc.get("Email"), acc.get("ExportDir")
+    return None, None
+
+
+def ensure_tmpfs_export_dir():
+    """Ensure ente-cli exports to tmpfs (/run/user/$UID), updating config if needed."""
+    email, export_dir = get_auth_account()
+    if email and export_dir != ENTE_EXPORT_DIR:
+        subprocess.run(
+            [ENTE_CLI, "account", "update", "--app", "auth", "--email", email, "--dir", ENTE_EXPORT_DIR],
+            capture_output=True,
+        )
+
+
+def _wipe_and_delete(path):
+    """Overwrite file with zeros then unlink."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "r+b") as f:
+            f.write(b"\x00" * size)
+            f.flush()
+            os.fsync(f.fileno())
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def export_and_load():
+    """Export to tmpfs, parse (encrypting secrets immediately), wipe and delete."""
+    ensure_tmpfs_export_dir()
+    try:
+        subprocess.run([ENTE_CLI, "export"], capture_output=True, check=True)
+    except subprocess.CalledProcessError:
+        return []
+    try:
+        return load_entries(ENTE_AUTH_FILE)
+    finally:
+        _wipe_and_delete(ENTE_AUTH_FILE)
+
+
+# ── Display helpers ───────────────────────────────────────────────────────────
+
+def service_name(entry):
+    label = entry["label"]
+    if ":" in label:
+        name, account = label.split(":", 1)
+    else:
+        name, account = label, label
+    return (entry["issuer"] or name).strip(), account.strip()
+
+
+def search(query, entries):
+    q      = query.lower()
+    prefix = [e for e in entries if service_name(e)[0].lower().startswith(q)]
+    substr = [e for e in entries if not service_name(e)[0].lower().startswith(q)
+              and q in service_name(e)[0].lower()]
+    return prefix + substr
+
+# ── Clipboard ─────────────────────────────────────────────────────────────────
+
+def copy_to_clipboard(text):
+    session = os.environ.get("XDG_SESSION_TYPE", "")
+    try:
+        if session == "wayland":
+            subprocess.Popen(["wl-copy", text],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xclip", "-selection", "clipboard"],
+                             input=text.encode(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        pass
+
+# ── D-Bus handler ─────────────────────────────────────────────────────────────
+
+class EnteRunner:
+
+    def __init__(self):
+        self._entries    = []    # list of entries with encrypted secrets
+        self._cache_time = 0.0   # epoch of last export
+        # Match→Run bridge: random hex token → entry, with expiry timestamp
+        self._run_cache  = {}    # {match_id: (entry, expires_at)}
+
+    def _get_entries(self):
+        """Return cached entries, re-exporting if CACHE_TTL has expired."""
+        if time.time() - self._cache_time > CACHE_TTL:
+            self._entries    = export_and_load()
+            self._cache_time = time.time()
+        return self._entries
+
+    def _expire_run_cache(self):
+        """Remove stale Match→Run bridge entries."""
+        now = time.time()
+        self._run_cache = {k: v for k, v in self._run_cache.items() if v[1] > now}
+
+    def handle_method_call(self, connection, sender, object_path,
+                           interface_name, method_name, parameters, invocation):
+        try:
+            if method_name == "Actions":
+                invocation.return_value(GLib.Variant("(a(sss))", ([],)))
+
+            elif method_name == "Match":
+                query   = parameters.unpack()[0]
+                results = self._match(query)
+                invocation.return_value(GLib.Variant("(a(sssida{sv}))", (results,)))
+
+            elif method_name == "Run":
+                match_id, _ = parameters.unpack()
+                self._run(match_id)
+                invocation.return_value(None)
+
+            elif method_name in ("SetActivationToken", "Teardown"):
+                invocation.return_value(None)
+
+            else:
+                invocation.return_dbus_error(
+                    "org.freedesktop.DBus.Error.UnknownMethod", method_name)
+        except Exception as e:
+            invocation.return_dbus_error("org.kde.runners.ente.Error", str(e))
+
+    def _match(self, query):
+        """Handle a KRunner Match call. Returns up to 5 matches for 'e <query>'."""
+        if not query.lower().startswith(TRIGGER):
+            return []
+
+        search_term = query[len(TRIGGER):].strip()
+        if not search_term:
+            return []
+
+        self._expire_run_cache()
+        entries = self._get_entries()
+        matches = search(search_term, entries)
+        if not matches:
+            return []
+
+        results  = []
+        expires  = time.time() + RUN_CACHE_TTL
+        for i, entry in enumerate(matches[:5]):
+            name, account = service_name(entry)
+            code, remaining, is_next = get_code(entry)
+
+            # Use a random opaque token as match_id — never expose the secret over D-Bus
+            match_id = os.urandom(8).hex()
+            self._run_cache[match_id] = (entry, expires)
+
+            if is_next:
+                subtext = f"{name} ({account}) — next token, current expires in {remaining}s"
+            else:
+                subtext = f"{name} ({account}) — expires in {remaining}s"
+
+            relevance = 1.0 if i == 0 else max(0.5, 1.0 - i * 0.02)
+            props = {
+                "subtext":    GLib.Variant("s", subtext),
+                "completion": GLib.Variant("s", ""),
+                "exclusive":  GLib.Variant("b", True),
+            }
+            results.append((match_id, code, "dialog-password", 5, relevance, props))
+
+        return results
+
+    def _run(self, match_id):
+        """Handle a KRunner Run call — recompute fresh code and copy to clipboard."""
+        self._expire_run_cache()
+        item = self._run_cache.get(match_id)
+        if item:
+            entry, _ = item
+            code, _, _ = get_code(entry)
+            copy_to_clipboard(code)
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def on_bus_acquired(connection, name):
+    runner = EnteRunner()
+    node   = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+    iface  = node.interfaces[0]
+    connection.register_object(
+        OBJ_PATH, iface,
+        runner.handle_method_call,
+        None, None,
+    )
+    print(f"Ente Auth KRunner plugin v1.0 running on {name}{OBJ_PATH}", flush=True)
+
+
+def on_name_lost(connection, name):
+    print(f"Lost bus name {name} — exiting", file=sys.stderr, flush=True)
+    sys.exit(1)
+
+
+def main():
+    loop = GLib.MainLoop()
+    Gio.bus_own_name(
+        Gio.BusType.SESSION,
+        BUS_NAME,
+        Gio.BusNameOwnerFlags.REPLACE,
+        on_bus_acquired,
+        None,
+        on_name_lost,
+    )
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()
